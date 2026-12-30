@@ -5,18 +5,21 @@ import io
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from collections import defaultdict
-from datetime import datetime
-from html import escape
+from datetime import datetime, timedelta
+from html import escape, unescape
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
-from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (BotCommand, BufferedInputFile, CallbackQuery, InlineKeyboardButton,
                            InlineKeyboardMarkup, KeyboardButton, LabeledPrice, Message,
                            PreCheckoutQuery, ReplyKeyboardMarkup)
@@ -33,7 +36,9 @@ FREE = int(os.getenv("FREE_PER_DAY", "10"))
 PRICES = {"plus": int(os.getenv("PRICE_PLUS", "150")), "shop": int(os.getenv("PRICE_SHOP", "500"))}
 PLANS = {"plus": "Плюс", "shop": "Магазин"}
 SUPPORT = os.getenv("SUPPORT", "")
-MAX_SECONDS = 180
+MAX_SECONDS = 180       # ответы в режиме ДЗ
+MAX_LONG = 900          # самое длинное голосовое, 15 минут
+LONG_SECONDS = 90       # длиннее этого бот делает конспект
 HISTORY = {("owes_me", True): "взял(а)", ("owes_me", False): "вернул(а)",
            ("i_owe", True): "вы взяли", ("i_owe", False): "вы вернули"}
 MONTH = 2_592_000  # Telegram принимает для подписки только 30 дней
@@ -42,15 +47,18 @@ dp = Dispatcher()
 dp.message.filter(F.chat.type == "private")
 locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 MENU = {"📅 Сегодня": "today", "📋 Все дела": "all", "🛒 Покупки": "shopping",
-        "💰 Долги": "debts", "📊 Расходы": "expenses"}
+        "💰 Долги": "debts", "📊 Расходы": "expenses", "🎯 Бюджет": "budget"}
+WEEK_BUTTON = "📈 Неделя"
 HW_BUTTON = "📚 ДЗ"
+CAN_SPEAK = bool(os.getenv("ELEVENLABS_API_KEY"))
 HW_HINTS = 2  # после скольких подсказок можно открыть решение
 # Цвет кнопок: "primary" синий, "success" зелёный, "danger" красный, None обычный.
-
+# Других цветов Telegram не даёт. Меняйте здесь.
 MENU_COLORS = {"📅 Сегодня": "primary", "📋 Все дела": "primary", "🛒 Покупки": None,
-               "💰 Долги": None, "📊 Расходы": None, HW_BUTTON: "success"}
+               "💰 Долги": None, "📊 Расходы": None, "🎯 Бюджет": None, WEEK_BUTTON: None, HW_BUTTON: "success"}
 COLORS = {"done:": "success", "fired:ok": "success", "payall:": "success", "join:": "success", "hw:more": "success",
-          "hw:hint": "primary", "undo:": "danger", "fired:stop": "danger", "closefam": "danger", "leave": "danger"}
+          "hw:hint": "primary", "dok:": "success", "rok:": "success", "tipadd:": "success", "kind:": "primary",
+          "dno:": "danger", "fix:": "primary", "undo:": "danger", "fired:stop": "danger", "closefam": "danger", "leave": "danger"}
 
 
 def key(text: str) -> KeyboardButton:
@@ -58,7 +66,8 @@ def key(text: str) -> KeyboardButton:
 
 
 MENU_KB = ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[
-    [key(t) for t in list(MENU)[:2]], [key(t) for t in list(MENU)[2:]], [key(HW_BUTTON)]])
+    [key(t) for t in list(MENU)[:2]], [key(t) for t in list(MENU)[2:5]],
+    [key("🎯 Бюджет"), key(WEEK_BUTTON), key(HW_BUTTON)]])
 
 
 def me(x: Message | CallbackQuery):
@@ -88,7 +97,7 @@ async def edit(c: CallbackQuery, text: str, markup=None) -> None:
             pass  # двойное нажатие: на экране уже то же самое
 
 
-
+# --- Экраны ---
 
 def checklist(u, view: str, title: str, rows):
     if not rows:
@@ -140,6 +149,24 @@ def expenses_view(u):
     return text, None
 
 
+def budget_view(u):
+    rows = s.budgets(u)
+    if not rows:
+        return "<b>Бюджет на месяц</b>\n\nЛимитов нет. Скажите, например: «лимит на еду 1500, транспорт 400».", None
+    n = s.now(u)
+    left_days = round((datetime(n.year + n.month // 12, n.month % 12 + 1, 1) - datetime(n.year, n.month, n.day)).days)
+    text = "<b>Бюджет на месяц</b>\n"
+    for b in rows:
+        used, limit, c = s.spent(u, b["category"], b["currency"]), b["amount"], b["currency"]
+        pct = used * 100 // limit
+        mark = "🔴" if used > limit else "🟡" if pct >= 80 else "🟢"
+        rest = f"осталось {s.money(limit - used, c)}" if used <= limit else f"превышен на {s.money(used - limit, c)}"
+        text += (f"\n{mark} <b>{b['category']}</b>: {s.money(used, c)} из {s.money(limit, c)} ({pct}%)\n"
+                 f"{'▰' * min(10, pct // 10)}{'▱' * (10 - min(10, pct // 10))} {rest}\n")
+    text += f"\nДней до конца месяца: {left_days}. Убрать лимит: «убери лимит на еду»."
+    return text, None
+
+
 def view(u, name: str, person: str = ""):
     if name == "shopping":
         return checklist(u, name, "Покупки" + (" (общий список)" if family(u)[1] else ""), s.shopping(u))
@@ -147,13 +174,18 @@ def view(u, name: str, person: str = ""):
         return debts_view(u, person)
     if name == "expenses":
         return expenses_view(u)
+    if name == "budget":
+        return budget_view(u)
     if name == "all":
         return checklist(u, name, "Все дела", s.tasks(u))
     if name == "tomorrow":
         return checklist(u, name, "Завтра", [r for r in s.tasks(u, s.day_end(u, 2)) if r["event_at"] >= s.day_end(u)])
     if name == "week":
         return checklist(u, name, "Ближайшие 7 дней", s.tasks(u, s.day_end(u, 7)))
-    return checklist(u, "today", "Сегодня", s.tasks(u, s.day_end(u)))
+    text, markup = checklist(u, "today", "Сегодня", s.tasks(u, s.day_end(u)))
+    if markup and CAN_SPEAK:
+        markup.inline_keyboard.append([btn("🔊 Прочитать вслух", "say:today")])
+    return text, markup
 
 
 @dp.message(CommandStart())
@@ -174,23 +206,29 @@ async def start(m: Message, command: CommandObject):
         "💸 «Потратил 40 на такси»\n"
         "🔄 «Перенеси встречу на 12», «Хлеб купил»\n"
         "❓ «Кто мне должен?», «Что у меня завтра?»\n\n"
-        "📚 Отправьте фото задачи, и я помогу решить её подсказками\n\n"
-        "/family общий список покупок\n/settings город и утренняя сводка\n/premium подписка\n\n"
+        "🎯 «Лимит на еду 1500, транспорт 400»\n"
+        "🔎 «Что я говорил про ремонт машины?»\n"
+        "🧩 «Помоги подготовиться к переезду»\n\n"
+        "📷 Отправьте фото: чек запишу в расходы, а задачу помогу решить подсказками\n"
+        "↪️ Перешлите сообщение из другого чата, и я найду в нём дела\n\n"
+        "/budget бюджет\n/week обзор недели\n/find поиск\n/history история и отмена\n/words словарь\n/family общий список покупок\n/settings город и утренняя сводка\n/premium подписка\n\n"
         f"Бесплатно: сообщений в день до {FREE}. Сообщения обрабатывают внешние ИИ-сервисы.", reply_markup=MENU_KB)
 
 
 @dp.message(F.text.in_(MENU))
-async def menu(m: Message):
+async def menu(m: Message, state: FSMContext):
+    await state.clear()  # нажал меню, значит, исправлять передумал
     text, markup = view(me(m), MENU[m.text])
     await m.answer(text, reply_markup=markup)
 
 
-@dp.message(Command("today", "shop", "debts", "money"))
+@dp.message(Command("today", "shop", "debts", "money", "budget"))
 async def commands(m: Message, command: CommandObject):
     text, markup = view(me(m), {"shop": "shopping", "money": "expenses"}.get(command.command, command.command))
     await m.answer(text, reply_markup=markup)
 
 
+# --- Кнопки записей ---
 
 @dp.callback_query(F.data.startswith("done:"))
 async def on_done(c: CallbackQuery):
@@ -241,6 +279,211 @@ async def on_undo(c: CallbackQuery):
         await c.answer("Отменить уже нельзя: эти записи потом менялись.", show_alert=True)
 
 
+# --- Исправление записи (функция 1) ---
+
+CATEGORIES = ["еда", "транспорт", "дом", "здоровье", "одежда", "связь", "дети", "подарки", "прочее"]
+# Что можно исправить у каждого вида записи
+FIELDS = {"debt": ["amount", "person", "when"], "expense": ["amount", "category", "text"],
+          "reminder": ["text", "when"], "shopping": ["text"], "note": ["text"]}
+NAMES = {"amount": "💵 Сумма", "person": "👤 Имя", "when": "📅 Дата", "category": "🏷 Категория", "text": "📝 Текст"}
+ASK = {"amount": "Напишите правильную сумму, например: 300",
+       "person": "Напишите правильное имя, например: Фарход",
+       "when": "Напишите дату и время, например: завтра 15:00 или 15.01 10:00",
+       "text": "Напишите правильный текст"}
+
+
+class Fix(StatesGroup):
+    value = State()  # бот ждёт новое значение
+
+
+def result_kb(batch: str) -> InlineKeyboardMarkup:
+    """Кнопки под ответом бота. «Исправить» есть, только если есть что исправлять."""
+    row = [btn("↩️ Отменить", f"undo:{batch}")]
+    if s.created_in(batch):
+        row.append(btn("✏️ Исправить", f"fix:{batch}"))
+    return kb(row)
+
+
+# --- Понимаем новое значение (без ИИ) ---
+
+def parse_amount(text: str) -> int | None:
+    """«300», «1 500,50 сомони» -> сумма в дирамах."""
+    m = re.fullmatch(r"(\d[\d ]{0,11})(?:[.,](\d{1,2}))?\s*[а-яёӣ.]*", text.strip().lower())
+    if not m:
+        return None
+    return (int(m[1].replace(" ", "")) * 100 + int((m[2] or "0").ljust(2, "0"))) or None
+
+
+def parse_when(text: str, old: datetime, now: datetime) -> datetime | None:
+    """«завтра 15:00», «15.01», «18:30». Чего не назвали, то остаётся прежним."""
+    text = text.strip().lower()
+    clock = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", text)
+    date = re.search(r"\b(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?\b", text)
+    word = next((d for w, d in (("послезавтра", 2), ("завтра", 1), ("пагоҳ", 1), ("сегодня", 0), ("имрӯз", 0))
+                 if w in text), None)
+    if not clock and not date and word is None:
+        return None
+    day = old
+    if word is not None:
+        day = now + timedelta(days=word)
+    elif date:
+        try:
+            day = now.replace(day=1, year=int(date[3] or now.year), month=int(date[2])).replace(day=int(date[1]))
+            if not date[3] and day.date() < now.date():
+                day = day.replace(year=day.year + 1)
+        except ValueError:  # например, 31.02
+            return None
+    hour, minute = (int(clock[1]), int(clock[2])) if clock else (old.hour, old.minute)
+    return day.replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+
+# --- Меняем запись ---
+
+def fix_item(u, r, field: str, text: str) -> tuple[str | None, str]:
+    """Возвращает (номер действия, ответ). Номер None значит, что ничего не изменилось."""
+    batch = uuid.uuid4().hex[:12]
+    if not r or r["done"] or field not in FIELDS.get(r["kind"], []):
+        return None, "Эту запись уже нельзя исправить."
+    if field == "amount":
+        new = parse_amount(text)
+        if not new:
+            return None, "Не понял сумму. " + ASK["amount"]
+        if r["kind"] == "debt":
+            paid = r["amount"] - r["left_"]  # сколько уже вернули
+            if new <= paid:
+                return None, f"Уже вернули {s.money(paid, r['currency'])}, сумма долга должна быть больше."
+            r2 = s.change(u, batch, r, amount=new, left_=new - paid)
+            s.add_ledger(u, batch, r["id"], new - r["amount"], fix=1)
+        else:
+            r2 = s.change(u, batch, r, amount=new)
+    elif field == "when":
+        zone, old = ZoneInfo(u["tz"]), r["event_at"] or r["remind_at"] or int(time.time())
+        when = parse_when(text, datetime.fromtimestamp(old, zone), s.now(u))
+        if not when:
+            return None, "Не понял дату. " + ASK["when"]
+        ts = int(when.timestamp())
+        if ts <= time.time():
+            return None, "Это время уже прошло. " + ASK["when"]
+        if r["kind"] == "debt":
+            r2 = s.change(u, batch, r, remind_at=ts)
+            return batch, f"{s.describe(r2, u['tz'])}\nнапомню {s.fmt_time(ts, u['tz'])}"
+        r2 = s.change(u, batch, r, event_at=ts, remind_at=s.first_remind(ts, r["before_min"]), month_day=when.day)
+    elif field == "category":
+        if text not in CATEGORIES:
+            return None, "Нет такой категории."
+        r2 = s.change(u, batch, r, category=text)
+    else:  # person или text
+        value = " ".join(text.split())[:60 if field == "person" else 500]
+        if not value:
+            return None, ASK[field]
+        r2 = s.change(u, batch, r, **{field: value})
+        s.learn(u, batch, r[field] or "", value)  # запоминаем в личный словарь
+    return batch, s.describe(r2, u["tz"])
+
+
+# --- Нажатия на кнопки ---
+
+def choose_field(u, r):
+    """Экран «Что исправить?»"""
+    row = [btn(NAMES[f], f"ff:{r['id']}:{f}") for f in FIELDS[r["kind"]]]
+    return s.describe(r, u["tz"]) + "\n\nЧто исправить?", kb(row, [btn("❌ Не надо", "fixno")])
+
+
+@dp.callback_query(F.data.startswith("fix:"))
+async def on_fix(c: CallbackQuery):
+    u = me(c)
+    rows = [r for i in s.created_in(c.data[4:]) if (r := s.get(u, i)) and not r["done"]]
+    if not rows:
+        return await c.answer("Исправлять уже нечего.", show_alert=True)
+    await c.answer()
+    if len(rows) == 1:
+        return await edit(c, *choose_field(u, rows[0]))
+    text = "\n".join(f"{n}. {s.describe(r, u['tz'])}" for n, r in enumerate(rows, 1))
+    nums = [btn(f"✏️ {n}", f"fi:{r['id']}") for n, r in enumerate(rows, 1)]
+    await edit(c, text + "\n\nКакую запись исправить?",
+               kb(*[nums[i:i + 5] for i in range(0, len(nums), 5)], [btn("❌ Не надо", "fixno")]))
+
+
+@dp.callback_query(F.data.startswith("fi:"))
+async def on_item(c: CallbackQuery):
+    u = me(c)
+    r = s.get(u, int(c.data[3:]))
+    await c.answer()
+    await edit(c, *(choose_field(u, r) if r and not r["done"] else ("Этой записи уже нет.",)))
+
+
+@dp.callback_query(F.data.startswith("ff:"))
+async def on_field(c: CallbackQuery, state: FSMContext):
+    _, item_id, field = c.data.split(":")
+    await c.answer()
+    if field == "category":
+        b = [btn(x, f"fc:{item_id}:{i}") for i, x in enumerate(CATEGORIES)]
+        return await edit(c, "Выберите категорию:", kb(b[:3], b[3:6], b[6:]))
+    await state.set_state(Fix.value)                             # теперь ждём текст
+    await state.update_data(item=int(item_id), field=field)      # запоминаем, что именно меняем
+    await edit(c, ASK[field], kb([btn("❌ Не надо", "fixno")]))
+
+
+@dp.callback_query(F.data.startswith("fc:"))
+async def on_category(c: CallbackQuery):
+    _, item_id, i = c.data.split(":")
+    u = me(c)
+    batch, text = fix_item(u, s.get(u, int(item_id)), "category", CATEGORIES[int(i)])
+    await c.answer()
+    await edit(c, ("Исправил:\n" if batch else "") + text, result_kb(batch) if batch else None)
+
+
+@dp.callback_query(F.data == "fixno")
+async def on_no(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await c.answer()
+    await edit(c, "Оставил как было. Изменить позже: /history")
+
+
+@dp.message(Fix.value, F.text, ~F.text.startswith("/"))
+async def on_value(m: Message, state: FSMContext):
+    data, u = await state.get_data(), me(m)
+    r = s.get(u, data["item"])
+    batch, text = fix_item(u, r, data["field"], m.text)
+    if batch or not r or r["done"]:
+        await state.clear()  # при ошибке ввода не очищаем: пусть попробует ещё раз
+    await m.answer(("Исправил:\n" if batch else "") + text, reply_markup=result_kb(batch) if batch else None)
+
+
+@dp.message(Fix.value, F.voice)
+async def on_voice(m: Message):
+    await m.answer("Исправление напишите текстом, чтобы голос не ошибся второй раз.")
+
+
+# --- История действий ---
+
+def history_view(u):
+    rows = s.history(u, 10)
+    if not rows:
+        return "<b>История</b>\n\nПусто", None
+    b = [btn(f"↩️ {n}", f"hist:{batch}") for n, (batch, _) in enumerate(rows, 1)]
+    text = "\n".join(f"{n}. {line}" for n, (_, line) in enumerate(rows, 1))
+    return f"<b>Последние действия</b>\n\n{text}\n\nНажмите номер, чтобы отменить.", kb(b[:5], b[5:])
+
+
+@dp.message(Command("history"))
+async def on_history(m: Message, state: FSMContext):
+    await state.clear()
+    text, markup = history_view(me(m))
+    await m.answer(text, reply_markup=markup)
+
+
+@dp.callback_query(F.data.startswith("hist:"))
+async def on_history_undo(c: CallbackQuery):
+    u = me(c)
+    if not s.undo(u, c.data[5:]):
+        return await c.answer("Сначала отмените более новое действие с этой записью.", show_alert=True)
+    await c.answer("Отменено")
+    await edit(c, *history_view(u))
+
+
+# --- Долги одного человека ---
+
 @dp.callback_query(F.data.startswith("who:"))
 async def on_person(c: CallbackQuery, bot: Bot):
     u = me(c)
@@ -257,8 +500,8 @@ async def on_person(c: CallbackQuery, bot: Bot):
     text = f"<b>{escape(name)}</b>\n\n" + ("\n".join(s.describe(x, u["tz"]) for x in rows[:20]) or "Долгов нет")
     text += "\n\n<b>История</b>\n" + "\n".join(
         f"{datetime.fromtimestamp(h['at'], ZoneInfo(u['tz'])):%d.%m.%y} "
-        f"{HISTORY[h['direction'], h['delta'] > 0]} "
-        f"{s.money(abs(h['delta']), h['currency'])}" for h in hist)
+        f"{'исправлено на' if h['fix'] else HISTORY[h['direction'], h['delta'] > 0]} "
+        f"{s.money(h['delta'] if h['fix'] else abs(h['delta']), h['currency'])}" for h in hist)
     buttons = []
     owed = defaultdict(int)
     for x in rows:
@@ -293,7 +536,7 @@ async def on_debts(c: CallbackQuery):
     await edit(c, *debts_view(me(c)))
 
 
-
+# --- Общий список покупок ---
 
 def family(u):
     owner = s.db.execute("SELECT * FROM users WHERE id=?", (u["list_id"],)).fetchone()
@@ -358,7 +601,8 @@ def settings_view(u):
     z = [btn(mark(u["tz"] == k, v), f"tz:{k}") for k, v in s.ZONES.items()]
     d = [btn(mark(u["digest"] == h, f"{h}:00" if h >= 0 else "Выкл."), f"digest:{h}") for h in (6, 7, 8, 9, -1)]
     return ("<b>Настройки</b>\n\nГород задаёт время напоминаний и валюту по умолчанию.\n"
-            "Нижний ряд: когда присылать утреннюю сводку."), kb(z[:2], z[2:], d)
+            "Ряд с часами: когда присылать утреннюю сводку.\nСоветы: не чаще одного в день."), kb(
+        z[:2], z[2:], d, [btn(mark(u["tips"], "💡 Советы: вкл." if u["tips"] else "💡 Советы: выкл."), f"tips:{1 - u['tips']}")])
 
 
 @dp.message(Command("settings"))
@@ -367,7 +611,7 @@ async def settings(m: Message):
     await m.answer(text, reply_markup=markup)
 
 
-@dp.callback_query(F.data.startswith(("tz:", "digest:")))
+@dp.callback_query(F.data.startswith(("tz:", "digest:", "tips:")))
 async def on_setting(c: CallbackQuery):
     key, val = c.data.split(":", 1)
     uid = me(c)["id"]
@@ -375,6 +619,8 @@ async def on_setting(c: CallbackQuery):
         s.db.execute("UPDATE users SET tz=? WHERE id=?", (val, uid))
     elif key == "digest":
         s.db.execute("UPDATE users SET digest=? WHERE id=?", (int(val), uid))
+    elif key == "tips":
+        s.db.execute("UPDATE users SET tips=? WHERE id=?", (int(val == "1"), uid))
     await c.answer("Сохранено")
     await edit(c, *settings_view(s.user(uid)))
 
@@ -443,6 +689,9 @@ async def export(m: Message):
     await m.answer_document(BufferedInputFile(buf.getvalue().encode("utf-8-sig"), "dolgi-i-rashody.csv"))
 
 
+
+
+wants_hw: dict[int, float] = {}  # кто нажал «ДЗ» и сейчас пришлёт фото задачи
 
 
 async def in_homework(m: Message) -> bool:
@@ -519,6 +768,7 @@ async def hw_start(m: Message):
     hw = s.homework(me(m)["id"])
     if hw:
         return await m.answer("Задача открыта. Пишите или говорите свой ответ, могу дать подсказку.", reply_markup=hw_kb(hw, False))
+    wants_hw[m.from_user.id] = time.time() + 900  # следующее фото точно задача
     await m.answer("Сфотографируйте задачу и отправьте мне. Готовый ответ сразу не дам, зато помогу решить самому.\n\n"
                    "Если на фото несколько задач, подпишите номер.")
 
@@ -530,12 +780,18 @@ async def hw_photo(m: Message, bot: Bot):
     else:
         d = m.document
         if d.mime_type not in ("image/jpeg", "image/png", "image/webp") or (d.file_size or 0) > 3_500_000:
-            return await m.answer("Отправьте задачу обычным фото, не файлом.")
+            return await m.answer("Отправьте обычным фото, не файлом.")
         photo = [d.file_id, d.mime_type]
-    await hw_turn(bot, me(m)["id"], "ПОДСКАЗКА", text=m.caption or "", photo=photo)
+    u, caption = me(m), m.caption or ""
+    if re.search(r"\b(чек|расход|касса)", caption.lower()):
+        return await read_receipt(bot, u["id"], photo)
+    if caption or s.homework(u["id"]) or wants_hw.get(u["id"], 0) > time.time():
+        return await hw_turn(bot, u["id"], "ПОДСКАЗКА", text=caption, photo=photo)
+    did = s.save_draft(u, "photo", {"photo": photo})
+    await m.answer("Что на фото?", reply_markup=kb([btn("🧾 Чек", f"kind:r:{did}"), btn("📚 Задача", f"kind:h:{did}")]))
 
 
-@dp.message(in_homework, F.voice | (F.text & ~F.text.startswith("/")))
+@dp.message(StateFilter(None), in_homework, F.voice | (F.text & ~F.text.startswith("/")))
 async def hw_answer(m: Message, bot: Bot):
     if m.voice and m.voice.duration > MAX_SECONDS:
         return await m.answer(f"Слишком длинная запись. Максимум {MAX_SECONDS // 60} минуты.")
@@ -561,13 +817,296 @@ async def on_hw(c: CallbackQuery, bot: Bot):
         await hw_turn(bot, uid, {"hint": "ПОДСКАЗКА", "show": "РЕШЕНИЕ", "more": "ПОХОЖАЯ"}[what], sid=sid)
 
 
+# --- Черновики: пересланное, длинное голосовое, план по шагам ---
+
+SAFE = {"add_reminder", "add_shopping", "add_note"}  # что можно взять из чужого сообщения
+
+
+def draft_view(u, did: str):
+    """Список предложений. Нажатие на номер убирает или возвращает пункт."""
+    d = s.draft(u, did, "acts")
+    if not d:
+        return "Это предложение устарело. Отправьте ещё раз.", None
+    lines, nums = [], []
+    for i, a in enumerate(d["actions"]):
+        off = i in d["off"]
+        line = s.preview(u, ai.Action(**a)).split("\n")[0]
+        lines.append(f"{i + 1}. " + (f"<s>{line}</s>" if off else line))
+        nums.append(btn(f"{'⬜️' if off else '✅'} {i + 1}", f"dt:{did}:{i}"))
+    text = f"<b>{escape(d['title'])}</b>\n\n" + "\n".join(lines) + "\n\nНажмите номер, чтобы убрать лишнее."
+    return text[:4000], kb(*[nums[i:i + 5] for i in range(0, len(nums), 5)],
+                           [btn("💾 Сохранить", f"dok:{did}"), btn("❌ Не надо", f"dno:{did}")])
+
+
+@dp.callback_query(F.data.startswith("dt:"))
+async def on_draft_toggle(c: CallbackQuery):
+    _, did, i = c.data.split(":")
+    u, i = me(c), int(i)
+    await c.answer()
+    if d := s.draft(u, did, "acts"):
+        d["off"] = [x for x in d["off"] if x != i] if i in d["off"] else [*d["off"], i]
+        s.update_draft(did, d)
+    await edit(c, *draft_view(u, did))
+
+
+@dp.callback_query(F.data.startswith("dok:"))
+async def on_draft_ok(c: CallbackQuery):
+    u, batch = me(c), new_batch()
+    d = s.take_draft(u, c.data[4:], "acts")
+    if not d:
+        return await c.answer("Уже сохранено или устарело.", show_alert=True)
+    await c.answer()
+    res = s.execute(u, batch, [ai.Action(**a) for i, a in enumerate(d["actions"]) if i not in d["off"]])
+    await edit(c, "Записал:\n" + "\n".join(res["lines"])[:3800] if res["lines"] else "Ничего не выбрано.",
+               result_kb(batch) if res["changed"] else None)
+
+
+@dp.callback_query(F.data.startswith("dno:"))
+async def on_draft_no(c: CallbackQuery):
+    s.db.execute("DELETE FROM drafts WHERE id=? AND user_id=?", (c.data[4:], me(c)["id"]))
+    await c.answer()
+    await edit(c, "Хорошо, ничего не записал.")
+
+
+async def propose(m: Message, bot: Bot, media) -> None:
+    """Пересланное или длинное сообщение: конспект и дела, которые человек подтверждает сам."""
+    u, fwd = me(m), bool(m.forward_origin)
+    async with locks[u["id"]]:
+        day = s.now(u).date().isoformat()
+        if not s.take_quota(u, day, FREE):
+            await m.answer(f"Бесплатные сообщения на сегодня закончились ({FREE}). Без лимита: /premium")
+            return
+        status = await m.answer("🎧 Слушаю и делаю конспект…" if media else "🔎 Ищу дела в сообщении…")
+        try:
+            text = m.text or ""
+            if media:
+                text = await speech.transcribe(await fetch(bot, media.file_id), media.mime_type or "audio/ogg")
+            if not text:
+                s.return_quota(u["id"], day)
+                await status.edit_text("Не расслышал. Повторите, пожалуйста.")
+                return
+            parts = []
+            if media and (media.duration or 0) >= LONG_SECONDS:
+                d = await ai.digest(text)
+                parts.append("📝 <b>Коротко</b>\n" + "\n".join("• " + escape(x) for x in d.points[:6]))
+                if d.facts:
+                    parts.append("📌 <b>Даты и суммы</b>\n" + "\n".join("• " + escape(x) for x in d.facts[:12]))
+            parsed = await ai.parse(s.now(u), text=text, currency=s.currency(u), forwarded=fwd,
+                                    words=[[w["wrong"], w["right_"]] for w in s.words(u)])
+        except Exception:
+            log.exception("Не удалось разобрать длинное или пересланное сообщение")
+            s.return_quota(u["id"], day)
+            await status.edit_text("Не получилось обработать. Попробуйте ещё раз, лимит не списан.")
+            return
+    ok = SAFE if fwd else SAFE | {"add_expense", "add_debt"}
+    acts = [a for a in parsed.actions if a.op in ok and s.preview(u, a)][:15]
+    if parts:
+        await status.edit_text("\n\n".join(parts)[:4000])
+    if acts:
+        did = s.save_draft(u, "acts", {"title": "Нашёл дела. Сохранить?", "off": [], "actions": [a.model_dump() for a in acts]})
+        text, markup = draft_view(u, did)
+    else:
+        text, markup = "Дел в этом сообщении не нашёл.", None
+    if parts:
+        await m.answer(text, reply_markup=markup)
+    else:
+        await status.edit_text(text, reply_markup=markup)
+
+
+# --- Чек по фотографии ---
+
+@dp.callback_query(F.data.startswith("kind:"))
+async def on_photo_kind(c: CallbackQuery, bot: Bot):
+    _, what, did = c.data.split(":")
+    u = me(c)
+    d = s.take_draft(u, did, "photo")
+    await c.answer()
+    if not d:
+        return await edit(c, "Это фото уже обработано. Отправьте ещё раз.")
+    await edit(c, "🧾 Читаю чек" if what == "r" else "📚 Это задача")
+    if what == "r":
+        await read_receipt(bot, u["id"], d["photo"])
+    else:
+        await hw_turn(bot, u["id"], "ПОДСКАЗКА", photo=d["photo"])
+
+
+async def read_receipt(bot: Bot, uid: int, photo: list) -> None:
+    u = s.user(uid)
+    day = s.now(u).date().isoformat()
+    if not s.take_quota(u, day, FREE):
+        await bot.send_message(uid, f"Бесплатные сообщения на сегодня закончились ({FREE}). Без лимита: /premium")
+        return
+    status = await bot.send_message(uid, "🧾 Читаю чек…")
+    try:
+        d = s.check_receipt(await ai.receipt(await fetch(bot, photo[0]), photo[1]))
+    except Exception:
+        log.exception("Не удалось прочитать чек")
+        s.return_quota(uid, day)
+        await status.edit_text("Не получилось обработать. Попробуйте ещё раз, лимит не списан.")
+        return
+    if not d:
+        s.return_quota(uid, day)
+        await status.edit_text("Не вижу итог чека. Сфотографируйте его целиком, ближе и при хорошем свете.")
+        return
+    cur = d["currency"] or s.currency(u)
+    text = f"🧾 <b>{escape(d['shop'] or 'Чек')}</b>" + (f", {escape(d['date'])}" if d["date"] else "") + "\n\n"
+    text += "\n".join(f"{escape(n)}: {s.money(a, cur)}" for n, a in d["items"][:30])
+    text += f"\n\n<b>Итого: {s.money(d['total'], cur)}</b>\nКатегория: {d['category']}"
+    if d["items"] and d["sum"] != d["total"]:  # сложил код, а не ИИ
+        text += f"\n\n⚠️ Товары в сумме дают {s.money(d['sum'], cur)}, а в чеке другой итог. Проверьте перед записью."
+    did = s.save_draft(u, "receipt", d)
+    await status.edit_text(text[:4000], reply_markup=kb([btn("💾 Записать расход", f"rok:{did}"), btn("❌ Не надо", f"dno:{did}")]))
+
+
+@dp.callback_query(F.data.startswith("rok:"))
+async def on_receipt_ok(c: CallbackQuery):
+    u, batch = me(c), new_batch()
+    d = s.take_draft(u, c.data[4:], "receipt")
+    if not d:
+        return await c.answer("Уже записано или устарело.", show_alert=True)
+    await c.answer("Записал")
+    await edit(c, "Записал:\n" + "\n".join(s.save_receipt(u, batch, d)), result_kb(batch))
+
+
+# --- Обзор недели ---
+
+@dp.message(F.text == WEEK_BUTTON)
+@dp.message(Command("week"))
+async def week(m: Message, state: FSMContext):
+    await state.clear()
+    u = me(m)
+    facts = s.week_facts(u)
+    if not facts:
+        return await m.answer("За неделю пока нечего показать. Скажите боту о делах и расходах.")
+    text, day = "", s.now(u).date().isoformat()
+    if s.take_quota(u, day, FREE):
+        try:
+            text = escape(await ai.review(re.sub(r"<[^>]+>", "", facts)))[:1500] + "\n\n"
+        except Exception:  # без ИИ обзор всё равно полезен: числа посчитал код
+            log.exception("Обзор без текста")
+            s.return_quota(u["id"], day)
+    await m.answer(f"📈 <b>Обзор недели</b>\n\n{text}{facts}"[:4000],
+                   reply_markup=kb([btn("🔊 Прочитать вслух", "say:week")]) if CAN_SPEAK else None)
+
+
+# --- Поиск ---
+
+def found_view(u, query: str, rows) -> str:
+    if not rows:
+        return f"🔎 По запросу «{escape(query[:100])}» ничего не нашёл."
+    lines = [f"{'✔️ ' if r['done'] else ''}{s.describe(r, u['tz'])[:300]}"
+             f" ({datetime.fromtimestamp(r['created_at'], ZoneInfo(u['tz'])):%d.%m.%y})" for r in rows[:15]]
+    return f"🔎 <b>{escape(query[:100])}</b>\n\n" + "\n".join(lines) + (f"\n\nи ещё {len(rows) - 15}" if len(rows) > 15 else "")
+
+
+async def search_view(u, query: str) -> str:
+    """Сначала ИИ ищет по смыслу. Его номера проверяем: показываем только записи этого человека."""
+    rows = {r["id"]: r for r in s.archive(u)}
+    ids = await ai.search(query, s.for_search(rows.values())) if rows else []
+    return found_view(u, query, [rows[i] for i in dict.fromkeys(ids) if i in rows])
+
+
+@dp.message(Command("find"))
+async def find(m: Message, command: CommandObject):
+    query = (command.args or "").strip()
+    if not query:
+        return await m.answer("Напишите, что искать: /find Фарход\nИли спросите: «что я говорил про ремонт машины?»")
+    u = me(m)
+    await m.answer(found_view(u, query, s.find_words(u, query)))
+
+
+# --- Словарь ---
+
+def words_view(u):
+    rows = s.words(u)
+    text = "<b>Мой словарь</b>\n\n" + ("\n".join(f"{n}. {escape(w['wrong'])} → <b>{escape(w['right_'])}</b>"
+                                                for n, w in enumerate(rows, 1)) or "Пусто")
+    text += "\n\nСлова попадают сюда, когда вы исправляете имя или текст. Добавить самому: /words фарук = Фарход"
+    b = [btn(f"🗑 {n}", f"wdel:{w['id']}") for n, w in enumerate(rows, 1)]
+    return text, kb(*[b[i:i + 5] for i in range(0, len(b), 5)]) if b else None
+
+
+@dp.message(Command("words"))
+async def words_cmd(m: Message, command: CommandObject):
+    u, pair = me(m), (command.args or "").split("=")
+    if len(pair) == 2:
+        s.learn(u, None, pair[0], pair[1])
+    text, markup = words_view(u)
+    await m.answer(text, reply_markup=markup)
+
+
+@dp.callback_query(F.data.startswith("wdel:"))
+async def on_word_delete(c: CallbackQuery):
+    u = me(c)
+    s.db.execute("DELETE FROM words WHERE id=? AND user_id=?", (int(c.data[5:]), u["id"]))
+    await c.answer("Удалено")
+    await edit(c, *words_view(u))
+
+
+# --- Голосовой ответ ---
+
+def spoken(html: str) -> str:
+    """Убираем разметку и значки, чтобы их не читали вслух."""
+    text = unescape(re.sub(r"<[^>]+>", "", html))
+    return re.sub(r"[^\w\s.,:;!?()%«»-]", "", text).strip()[:900]
+
+
+@dp.callback_query(F.data.startswith("say:"))
+async def on_say(c: CallbackQuery, bot: Bot):
+    u = me(c)
+    day = s.now(u).date().isoformat()
+    text = spoken(s.week_facts(u) if c.data == "say:week" else view(u, "today")[0])
+    if not s.take_quota(u, day, FREE):
+        return await c.answer("Бесплатные сообщения на сегодня закончились.", show_alert=True)
+    await c.answer("Записываю голос…")
+    try:
+        audio = await speech.say(text)
+    except Exception:
+        log.exception("Озвучка не сработала")
+        s.return_quota(u["id"], day)
+        await bot.send_message(u["id"], "Не получилось озвучить. Проверьте, что у ключа ElevenLabs включён Text to Speech.")
+        return
+    await bot.send_voice(u["id"], BufferedInputFile(audio, "otvet.mp3"))
+
+
+# --- Советы ---
+
+@dp.callback_query(F.data.startswith("tipadd:"))
+async def on_tip_add(c: CallbackQuery):
+    u, batch = me(c), new_batch()
+    r = s.get(u, int(c.data[7:]))
+    await c.answer()
+    if r and r["kind"] == "shopping":
+        res = s.execute(u, batch, [ai.Action(op="add_shopping", text=r["text"])])
+        await edit(c, "Записал:\n" + "\n".join(res["lines"]), result_kb(batch))
+
+
+async def send_tips(bot: Bot) -> None:
+    """Не чаще одного совета в день, только днём и только тем, кто включил их в /settings."""
+    for u in s.db.execute("SELECT * FROM users WHERE tips=1").fetchall():
+        n = s.now(u)
+        if not 12 <= n.hour < 18 or s.db.execute("SELECT 1 FROM tips WHERE user_id=? AND at>?", (
+                u["id"], int(n.replace(hour=0, minute=0, second=0).timestamp()))).fetchone():
+            continue
+        if found := s.tip(u):
+            kind, text, item_id = found
+            button = {"debt": btn("✉️ Подготовить", f"who:{item_id}"), "buy": btn("🛒 Добавить", f"tipadd:{item_id}"),
+                      "task": btn("✅ Сделано", f"fired:ok:{item_id}")}[kind]
+            try:
+                await bot.send_message(u["id"], text, disable_notification=True, reply_markup=kb([button]))
+            except Exception:
+                log.info("Совет не доставлен %s", u["id"])
+
+
 # --- Главное: голос или текст -> действия ---
 
-@dp.message(F.voice | F.audio | (F.text & ~F.text.startswith("/")))
+@dp.message(StateFilter(None), F.voice | F.audio | (F.text & ~F.text.startswith("/")))
 async def handle(m: Message, bot: Bot):
     u, media = me(m), m.voice or m.audio
-    if media and ((media.duration or 0) > MAX_SECONDS or (media.file_size or 0) > 14_000_000):
-        return await m.answer(f"Слишком длинная запись. Максимум {MAX_SECONDS // 60} минуты.")
+    if media and ((media.duration or 0) > MAX_LONG or (media.file_size or 0) > 14_000_000):
+        return await m.answer(f"Слишком длинная запись. Максимум {MAX_LONG // 60} минут.")
+    if m.forward_origin or media and (media.duration or 0) >= LONG_SECONDS:
+        return await propose(m, bot, media)  # чужое или длинное: сначала показать, потом сохранять
     async with locks[u["id"]]:  # сообщения одного человека идут строго по очереди
         u, day = s.user(u["id"]), s.now(u).date().isoformat()
         if not s.take_quota(u, day, FREE):
@@ -576,7 +1115,8 @@ async def handle(m: Message, bot: Bot):
         batch = new_batch()
         dialog = u["ask"] if u["ask"] and u["ask_until"] > time.time() else ""
         try:
-            kw = {"items": s.ai_context(u), "currency": s.currency(u), "dialog": dialog}
+            kw = {"items": s.ai_context(u), "currency": s.currency(u), "dialog": dialog,
+                  "words": [[w["wrong"], w["right_"]] for w in s.words(u)]}
             if media:
                 buf = io.BytesIO()
                 await bot.download(media, destination=buf)
@@ -596,17 +1136,31 @@ async def handle(m: Message, bot: Bot):
 
     parts = [f"<i>«{escape(said[:600])}»</i>"] if media and said else []
     if res["lines"]:
-        parts.append("\n".join(res["lines"]))
+        parts.append(("Записал:\n" if res["changed"] else "") + "\n".join(res["lines"]))
     if res["ask"]:
         parts.append("❓ " + escape(res["ask"]))
-    markup = kb([btn("↩️ Отменить", f"undo:{batch}")]) if res["changed"] else None
-    if not (res["lines"] or res["ask"] or res["queries"]):
+    markup = result_kb(batch) if res["changed"] else None
+    if not (res["lines"] or res["ask"] or res["queries"] or res["search"] or res["plan"]):
         s.return_quota(u["id"], day)
         parts.append("Не нашёл здесь дел. Скажите, например: «Завтра в 9 позвонить маме».")
     if len(res["queries"]) == 1 and not (res["lines"] or res["ask"]):
         text, markup = view(u, *res["queries"][0])
         parts.append(text)
         res["queries"] = []
+    extra = None
+    try:
+        if res["plan"]:
+            extra = draft_view(u, s.save_draft(u, "acts", {"title": f"🧩 План: {res['plan'][:200]}", "off": [], "actions": [
+                a.model_dump() for a in await ai.plan(res["plan"], s.now(u))]}))
+        elif res["search"]:
+            extra = await search_view(u, res["search"]), None
+    except Exception:
+        log.exception("Не удалось выполнить поиск или план")
+        extra = "Не получилось обработать запрос. Попробуйте ещё раз.", None
+    if extra and not parts:
+        parts, markup = [extra[0]], extra[1]
+    elif extra:
+        await m.answer(extra[0], reply_markup=extra[1])
     text = "\n\n".join(parts) or "Вот что нашёл:"
     if len(text) > 4000:
         text = f"Готово, записей: {len(res['lines'])}. Они в меню внизу."
@@ -664,7 +1218,7 @@ async def send_digests(bot: Bot) -> None:
 
 async def background(bot: Bot) -> None:
     while True:
-        for job in (send_due, send_digests):
+        for job in (send_due, send_digests, send_tips):
             try:
                 await job(bot)
             except Exception:
@@ -679,7 +1233,8 @@ async def main() -> None:
             raise SystemExit(f"Заполните {key} в файле .env")
     bot = Bot(os.environ["BOT_TOKEN"], default=DefaultBotProperties(parse_mode="HTML"))
     await bot.set_my_commands([BotCommand(command=a, description=b) for a, b in [
-        ("today", "Дела на сегодня"), ("shop", "Покупки"), ("debts", "Долги"), ("money", "Расходы"), ("dz", "Помощь с домашкой"),
+        ("today", "Дела на сегодня"), ("shop", "Покупки"), ("debts", "Долги"), ("money", "Расходы"), ("dz", "Помощь с домашкой"), ("history", "История и отмена"),
+        ("budget", "Бюджет на месяц"), ("week", "Обзор недели"), ("find", "Поиск"), ("words", "Мой словарь"),
         ("family", "Общий список покупок"), ("settings", "Город и сводка"), ("premium", "Подписка"),
         ("export", "Выгрузка в таблицу"), ("paysupport", "Вопросы об оплате")]])
     task = asyncio.create_task(background(bot))

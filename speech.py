@@ -49,7 +49,7 @@ async def elevenlabs(audio: bytes, mime: str) -> str:
     form.add_field("secondary_language_codes", "ru")
     form.add_field("tag_audio_events", "false")
     form.add_field("file", audio, filename="voice.ogg", content_type=mime)
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60), trust_env=True) as http:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300), trust_env=True) as http:
         async with http.post(ELEVEN_URL, data=form, headers={"xi-api-key": os.environ["ELEVENLABS_API_KEY"]}) as r:
             if r.status != 200:
                 raise RuntimeError(f"ElevenLabs {r.status}: {(await r.text())[:300]}")
@@ -64,3 +64,16 @@ if ENGINE not in ENGINES:
 
 async def transcribe(audio: bytes, mime: str = "audio/ogg", engine: str = ENGINE) -> str:
     return await ENGINES[engine][0](audio, mime)
+
+
+async def say(text: str) -> bytes:
+    """Текст -> голос (mp3). Нужен ключ ElevenLabs с правом Text to Speech."""
+    voice = os.getenv("ELEVENLABS_VOICE") or "JBFqnCBsd6RMkjVDRZzb"
+    url = os.getenv("ELEVENLABS_TTS_URL", "https://api.elevenlabs.io/v1/text-to-speech")
+    body = {"text": text, "model_id": os.getenv("ELEVENLABS_TTS_MODEL") or "eleven_v4"}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90), trust_env=True) as http:
+        async with http.post(f"{url}/{voice}", json=body,
+                             headers={"xi-api-key": os.environ["ELEVENLABS_API_KEY"]}) as r:
+            if r.status != 200:
+                raise RuntimeError(f"ElevenLabs TTS {r.status}: {(await r.text())[:300]}")
+            return await r.read()

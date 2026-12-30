@@ -6,7 +6,7 @@ import secrets
 import sqlite3
 import time
 from datetime import datetime, timedelta
-from html import escape
+from html import escape, unescape
 from zoneinfo import ZoneInfo
 
 ZONES = {"Asia/Dushanbe": "Душанбе", "Europe/Moscow": "Москва",
@@ -41,7 +41,20 @@ CREATE TABLE IF NOT EXISTS homework( -- текущая задача ученик
   user_id INTEGER PRIMARY KEY, sid TEXT NOT NULL, photos TEXT NOT NULL, task TEXT NOT NULL,
   solution TEXT NOT NULL, history TEXT NOT NULL, hints INTEGER NOT NULL, until INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS payments(charge_id TEXT PRIMARY KEY, user_id INTEGER, plan TEXT, stars INTEGER, at INTEGER);
+CREATE TABLE IF NOT EXISTS budgets(  -- лимиты на месяц
+  user_id INTEGER, category TEXT, currency TEXT, amount INTEGER NOT NULL, PRIMARY KEY(user_id, category, currency));
+CREATE TABLE IF NOT EXISTS words(    -- личный словарь: как услышано -> как правильно
+  id INTEGER PRIMARY KEY, user_id INTEGER, wrong TEXT, right_ TEXT, batch TEXT, UNIQUE(user_id, wrong));
+CREATE TABLE IF NOT EXISTS drafts(   -- предложения, которые ждут кнопку «Сохранить»
+  id TEXT PRIMARY KEY, user_id INTEGER, kind TEXT, data TEXT, until INTEGER);
+CREATE TABLE IF NOT EXISTS tips(user_id INTEGER, key TEXT, at INTEGER, PRIMARY KEY(user_id, key));
 """)
+
+# Старая база не знает о столбце fix: добавляем его, записи не теряются
+if "fix" not in [c["name"] for c in db.execute("PRAGMA table_info(ledger)")]:
+    db.execute("ALTER TABLE ledger ADD COLUMN fix INTEGER NOT NULL DEFAULT 0")
+if "tips" not in [c["name"] for c in db.execute("PRAGMA table_info(users)")]:
+    db.execute("ALTER TABLE users ADD COLUMN tips INTEGER NOT NULL DEFAULT 0")  # советы: 0 выключены
 
 
 # --- Пользователь ---
@@ -143,12 +156,54 @@ def undo(u, batch: str) -> bool:
             db.execute(f"UPDATE items SET {','.join(k + '=?' for k in old)} WHERE id=?",
                        (*old.values(), r["item_id"]))
         db.execute("DELETE FROM ledger WHERE batch=?", (batch,))
+        db.execute("DELETE FROM words WHERE batch=?", (batch,))
         db.execute("DELETE FROM journal WHERE batch=?", (batch,))
         db.execute("COMMIT")
     except Exception:
         db.execute("ROLLBACK")
         raise
     return True
+
+
+def add_ledger(u, batch: str, item_id: int, delta: int, fix: int = 0) -> None:
+    db.execute("INSERT INTO ledger(batch,item_id,user_id,delta,at,fix) VALUES(?,?,?,?,?,?)",
+               (batch, item_id, u["id"], delta, int(time.time()), fix))
+
+
+def created_in(batch: str) -> list[int]:
+    """Записи этого действия, которые можно исправить: новые или изменённые, но не возврат долга."""
+    return [r["item_id"] for r in db.execute(
+        "SELECT DISTINCT j.item_id FROM journal j JOIN items i ON i.id=j.item_id WHERE j.batch=? AND i.done=0"
+        " AND (j.before IS NULL OR NOT EXISTS(SELECT 1 FROM ledger l WHERE l.batch=j.batch"
+        " AND l.item_id=j.item_id AND l.fix=0)) ORDER BY j.item_id", (batch,))]
+
+
+def history(u, limit: int = 10) -> list[tuple[str, str]]:
+    """Последние действия: (номер действия, описание)."""
+    out = []
+    for b in db.execute("SELECT batch, MAX(id) m FROM journal WHERE user_id=? GROUP BY batch"
+                        " ORDER BY m DESC LIMIT ?", (u["id"], limit)).fetchall():
+        lines = []
+        for j in db.execute("SELECT * FROM journal WHERE batch=? ORDER BY id", (b["batch"],)).fetchall():
+            r = db.execute("SELECT * FROM items WHERE id=?", (j["item_id"],)).fetchone()
+            if not r:
+                continue
+            name = describe(r, u["tz"])
+            if j["before"] is None:
+                lines.append(name)
+                continue
+            paid = db.execute("SELECT delta FROM ledger WHERE batch=? AND item_id=? AND fix=0",
+                              (b["batch"], r["id"])).fetchone()
+            if paid:
+                lines.append(f"↩ {escape(r['person'])}: возврат {money(abs(paid['delta']), r['currency'])}")
+            elif r["done"] and not json.loads(j["before"])["done"]:
+                lines.append(("✅ Сделано: " if r["done"] == 1 else "🗑 Удалено: ") + escape(r["text"] or r["person"] or ""))
+            else:
+                lines.append("✏️ Изменено: " + name)
+        if lines:
+            line = unescape("; ".join(lines))  # режем до экранирования, чтобы не разрезать &lt;
+            out.append((b["batch"], escape(line if len(line) <= 300 else line[:300] + "…")))
+    return out
 
 
 # --- Время и повторы ---
@@ -287,8 +342,7 @@ def pay(u, batch: str, rows: list, amount: int | None) -> tuple[list[str], int]:
         part = r["left_"] if rest is None else min(rest, r["left_"])
         left = r["left_"] - part
         new = change(u, batch, r, left_=left, done=int(left == 0))
-        db.execute("INSERT INTO ledger(batch,item_id,user_id,delta,at) VALUES(?,?,?,?,?)",
-                   (batch, r["id"], u["id"], -part, int(time.time())))
+        add_ledger(u, batch, r["id"], -part)
         if rest is not None:
             rest -= part
         who = escape(r["person"])
@@ -306,7 +360,7 @@ def parse_when(u, s: str | None) -> int | None:
 
 def execute(u, batch: str, actions: list) -> dict:
     """Выполняет действия ИИ. Всё, что он прислал, здесь проверяется заново."""
-    res = {"lines": [], "queries": [], "ask": None, "shopping": [], "changed": False}
+    res = {"lines": [], "queries": [], "ask": None, "shopping": [], "changed": False, "search": None, "plan": None}
     say = res["lines"].append
     db.execute("BEGIN")
     try:
@@ -346,8 +400,22 @@ def _one(u, batch, a, res, say) -> None:
     elif a.op == "add_note" and text:
         say(describe(add(u, batch, kind="note", text=text), tz))
     elif a.op == "add_expense" and cents:
-        say(describe(add(u, batch, kind="expense", text=text, amount=cents, currency=cur,
-                         category=a.category or "прочее"), tz))
+        category = a.category or "прочее"
+        say(describe(add(u, batch, kind="expense", text=text, amount=cents, currency=cur, category=category), tz))
+        for line in budget_warnings(u, category, cur, cents):
+            say(line)
+    elif a.op == "set_budget":
+        name = a.category or ALL
+        if cents:
+            db.execute("INSERT OR REPLACE INTO budgets VALUES(?,?,?,?)", (u["id"], name, cur, cents))
+            say(f"🎯 Лимит на месяц, {name}: {money(cents, cur)}. Уже потрачено {money(spent(u, name, cur), cur)}")
+        elif a.amount == 0:
+            db.execute("DELETE FROM budgets WHERE user_id=? AND category=?", (u["id"], name))
+            say(f"🎯 Лимит «{name}» убран")
+        else:
+            res["ask"] = res["ask"] or "Какой лимит на месяц поставить?"
+    elif a.op in ("search", "plan") and text:
+        res[a.op] = text  # для этого нужен ещё один запрос к ИИ, его сделает bot.py
     elif a.op == "add_debt":
         if not (person and cents and a.direction):
             res["ask"] = res["ask"] or "Не понял долг. Кто кому должен и сколько?"
@@ -357,8 +425,7 @@ def _one(u, batch, a, res, say) -> None:
                       + timedelta(days=DEBT_EVERY_DAYS)).timestamp())
         r = add(u, batch, kind="debt", text=text, person=person, amount=cents, left_=cents,
                 currency=cur, direction=a.direction, remind_at=ts)
-        db.execute("INSERT INTO ledger(batch,item_id,user_id,delta,at) VALUES(?,?,?,?,?)",
-                   (batch, r["id"], u["id"], cents, int(t)))
+        add_ledger(u, batch, r["id"], cents)
         total = sum(d["left_"] for d in debts(u) if d["person"].casefold() == person.casefold()
                     and d["currency"] == cur and d["direction"] == a.direction)
         say(describe(r, tz) + (f"\n     всего: <b>{money(total, cur)}</b>" if total != cents else "")
@@ -415,3 +482,192 @@ def _one(u, batch, a, res, say) -> None:
         res["queries"].append((a.query, person))
     elif a.op == "ask" and text:
         res["ask"] = text
+
+
+# --- 2.2. Бюджет ---
+
+ALL = "всего"
+
+
+def spent(u, category: str, cur: str, back: int = 0) -> int:
+    return sum(r["s"] for r in month_expenses(u, back) if r["currency"] == cur and category in (ALL, r["category"]))
+
+
+def budgets(u):
+    return db.execute("SELECT * FROM budgets WHERE user_id=? ORDER BY category=?, amount DESC", (u["id"], ALL)).fetchall()
+
+
+def budget_warnings(u, category: str, cur: str, added: int) -> list[str]:
+    """Предупреждает, когда новая трата перешла 80% лимита или лимит превышен."""
+    out = []
+    for b in budgets(u):
+        if b["currency"] != cur or b["category"] not in (category, ALL):
+            continue
+        now_, limit = spent(u, b["category"], cur), b["amount"]
+        if now_ > limit:
+            out.append(f"🔴 Лимит «{b['category']}» превышен на {money(now_ - limit, cur)}")
+        elif now_ * 100 >= limit * 80 > (now_ - added) * 100:
+            out.append(f"🟡 Лимит «{b['category']}»: потрачено {now_ * 100 // limit}%, осталось {money(limit - now_, cur)}")
+    return out
+
+
+# --- 3.3, 3.5, 3.6. Черновики: сначала показать, потом сохранить ---
+
+def preview(u, action) -> str:
+    """Как запись будет выглядеть. Выполняем и сразу отменяем, в базе ничего не остаётся."""
+    res = {"lines": [], "queries": [], "ask": None, "shopping": [], "search": None, "plan": None}
+    db.execute("BEGIN")
+    try:
+        _one(u, "preview", action, res, res["lines"].append)
+    finally:
+        db.execute("ROLLBACK")
+    return "\n".join(res["lines"])
+
+
+def save_draft(u, kind: str, data: dict) -> str:
+    db.execute("DELETE FROM drafts WHERE until<?", (int(time.time()),))
+    did = secrets.token_hex(6)
+    db.execute("INSERT INTO drafts VALUES(?,?,?,?,?)",
+               (did, u["id"], kind, json.dumps(data, ensure_ascii=False), int(time.time()) + 86400))
+    return did
+
+
+def draft(u, did: str, kind: str) -> dict | None:
+    r = db.execute("SELECT data FROM drafts WHERE id=? AND user_id=? AND kind=? AND until>?",
+                   (did, u["id"], kind, int(time.time()))).fetchone()
+    return json.loads(r["data"]) if r else None
+
+
+def update_draft(did: str, data: dict) -> None:
+    db.execute("UPDATE drafts SET data=? WHERE id=?", (json.dumps(data, ensure_ascii=False), did))
+
+
+def take_draft(u, did: str, kind: str) -> dict | None:
+    """Забирает черновик. Второе нажатие уже ничего не получит, поэтому расход не запишется дважды."""
+    data = draft(u, did, kind)
+    return data if data and db.execute("DELETE FROM drafts WHERE id=?", (did,)).rowcount else None
+
+
+def check_receipt(r) -> dict | None:
+    """Складывает товары кодом и сравнивает с итогом чека. Суммы в дирамах."""
+    total = round(r.total * 100)
+    if not r.is_receipt or not 0 < total < 10 ** 11:
+        return None
+    items = [(p.name.strip()[:60], round(p.amount * 100)) for p in r.items[:60]]
+    return {"shop": r.shop.strip()[:60], "date": r.date, "items": items, "total": total,
+            "sum": sum(a for _, a in items) - round(abs(r.discount) * 100), "category": r.category,
+            "currency": (r.currency or "").strip().lower()[:20]}
+
+
+def save_receipt(u, batch: str, d: dict) -> list[str]:
+    cur = d["currency"] or currency(u)
+    f = {}
+    try:  # расход попадает в день покупки, если дата похожа на правду
+        day = datetime.fromisoformat(d["date"]).replace(hour=12, tzinfo=ZoneInfo(u["tz"]))
+        if timedelta(0) < now(u) - day < timedelta(days=366):
+            f["created_at"] = int(day.timestamp())
+    except (TypeError, ValueError):
+        pass
+    text = (d["shop"] or "чек") + (": " + ", ".join(n for n, _ in d["items"][:8]) if d["items"] else "")
+    r = add(u, batch, kind="expense", text=text[:300], amount=d["total"], currency=cur, category=d["category"], **f)
+    return [describe(r, u["tz"]), *budget_warnings(u, d["category"], cur, d["total"])]
+
+
+# --- 3.4. Недельный обзор: все числа считает код ---
+
+def week_facts(u) -> str:
+    t = int(time.time())
+
+    def by_cat(a, b):
+        return db.execute("SELECT currency, category, SUM(amount) s FROM items WHERE user_id=? AND kind='expense'"
+                          " AND done=0 AND created_at>? AND created_at<=? GROUP BY currency, category ORDER BY s DESC",
+                          (u["id"], a, b)).fetchall()
+    week, day = 7 * 86400, 86400
+    cur, prev = by_cat(t - week, t), by_cat(t - 2 * week, t - week)
+    out = []
+    for c in dict.fromkeys(r["currency"] for r in [*cur, *prev]):
+        a, b = sum(r["s"] for r in cur if r["currency"] == c), sum(r["s"] for r in prev if r["currency"] == c)
+        diff = f"на {money(abs(a - b), c)} {'больше' if a > b else 'меньше'}" if a != b else "столько же"
+        out.append(f"💸 Потрачено за 7 дней: {money(a, c)}" + (f", {diff}, чем за прошлые 7" if b else ""))
+        old = {r["category"]: r["s"] for r in prev if r["currency"] == c}
+        for r in [r for r in cur if r["currency"] == c][:4]:
+            d = r["s"] - old.get(r["category"], 0)
+            out.append(f"   {r['category']}: {money(r['s'], c)}" + (f" ({'+' if d > 0 else '−'}{money(abs(d), c)})" if b and d else ""))
+    open_ = tasks(u)
+    if open_:
+        oldest = min(open_, key=lambda r: r["created_at"])
+        out.append(f"📋 Открытых дел: {len(open_)}, самое старое ждёт дней: {(t - oldest['created_at']) // day} "
+                   f"({escape(oldest['text'][:60])})")
+    for d, title in (("owes_me", "Тебе должны"), ("i_owe", "Ты должен")):
+        for c in dict.fromkeys(r["currency"] for r in debts(u) if r["direction"] == d):
+            s_ = sum(r["left_"] for r in debts(u) if r["direction"] == d and r["currency"] == c)
+            out.append(f"💰 {title}: {money(s_, c)}")
+    for b in budgets(u):
+        out.append(f"🎯 Лимит {b['category']}: {spent(u, b['category'], b['currency']) * 100 // b['amount']}% за месяц")
+    return "\n".join(out)
+
+
+# --- 3.8. Поиск ---
+
+def archive(u, limit: int = 300):
+    """Последние записи человека, и открытые, и сделанные."""
+    return db.execute("SELECT * FROM items WHERE done!=2 AND ((kind!='shopping' AND user_id=?) OR"
+                      " (kind='shopping' AND list_id=?)) ORDER BY id DESC LIMIT ?", (u["id"], u["list_id"], limit)).fetchall()
+
+
+def find_words(u, query: str):
+    """Поиск по словам, без ИИ. Регистр не важен."""
+    words = query.casefold().split()
+    return [r for r in archive(u, 3000) if all(
+        w in " ".join(filter(None, (r["text"], r["person"], r["category"]))).casefold() for w in words)]
+
+
+def for_search(rows) -> list[dict]:
+    return [{k: v for k, v in (("id", r["id"]), ("вид", r["kind"]), ("текст", r["text"]), ("кто", r["person"]),
+                               ("категория", r["category"])) if v} for r in rows]
+
+
+# --- 3.9. Словарь ---
+
+def learn(u, batch: str | None, wrong: str, right: str) -> None:
+    wrong, right = " ".join(wrong.split()), " ".join(right.split())
+    if wrong and right and wrong.casefold() != right.casefold() and max(len(wrong), len(right)) <= 40:
+        db.execute("INSERT OR REPLACE INTO words(user_id,wrong,right_,batch) VALUES(?,?,?,?)",
+                   (u["id"], wrong.casefold(), right, batch))
+
+
+def words(u):
+    return db.execute("SELECT * FROM words WHERE user_id=? ORDER BY id DESC LIMIT 50", (u["id"],)).fetchall()
+
+
+# --- 3.12. Советы ---
+
+def tip(u) -> tuple[str, str, int] | None:
+    """Один совет: (вид, текст, номер записи). Одно и то же не чаще раза в две недели."""
+    t, day = int(time.time()), 86400
+    found = []
+    for r in debts(u):
+        age = (t - r["created_at"]) // day
+        if r["direction"] == "owes_me" and age >= 14:
+            found.append(("debt", f"💡 {escape(r['person'])} должен тебе {money(r['left_'], r['currency'])}, "
+                          f"прошло дней: {age}. Подготовить сообщение?", r["id"]))
+    zone, today = ZoneInfo(u["tz"]), now(u).date()
+    have = {r["text"].casefold() for r in shopping(u)}
+    days: dict[str, dict] = {}
+    for r in db.execute("SELECT * FROM items WHERE kind='shopping' AND done=1 AND user_id=? AND created_at>?",
+                        (u["id"], t - 23 * day)).fetchall():
+        ago = (today - datetime.fromtimestamp(r["created_at"], zone).date()).days
+        days.setdefault(r["text"].casefold(), {})[ago] = r
+    for name, d in days.items():
+        if {7, 14, 21} <= d.keys() and name not in have:
+            found.append(("buy", f"💡 Три недели подряд ты покупаешь в этот день: {escape(d[7]['text'])}. "
+                          "Добавить в список?", d[7]["id"]))
+    for r in tasks(u):
+        if r["event_at"] and t - r["event_at"] > 3 * day:
+            found.append(("task", f"💡 Дело просрочено: {escape(r['text'])}. Сделано или больше не нужно?", r["id"]))
+    for kind, text, item_id in found:
+        key = f"{kind}:{item_id if kind != 'buy' else text}"
+        if not db.execute("SELECT 1 FROM tips WHERE user_id=? AND key=? AND at>?", (u["id"], key, t - 14 * day)).fetchone():
+            db.execute("INSERT OR REPLACE INTO tips VALUES(?,?,?)", (u["id"], key, t))
+            return kind, text, item_id
+    return None
